@@ -52,21 +52,26 @@ Lines. Check stderr and the [exit code](/docs/errors).
 blood-browser media example.com --download-dir files
 ```
 
-This opens the page, then saves what it shows: images (including
-backgrounds and those a script adds), video posters, and the files behind
-`<video>` and `<audio>`, also inside frames. Files go to `media` unless
+This opens the page and shows a numbered list of its media: images
+(including backgrounds and those a script adds), video posters, and the
+files behind `<video>` and `<audio>`, also inside frames. Type the numbers
+you want, like `2` or `1,4-6`, or `all`. Press Enter for none.
+
+In a script, use `--pick 2` or `--pick all` to answer beforehand. Without
+a terminal or `--pick`, nothing is saved. A page can change between visits,
+so its numbers can too. Files go to `media` unless
 `--download-dir` names another directory, and never replace existing ones.
 The JSON report on standard output lists each address with its file, or
 the reason there is none.
 
 Use `--media-types video,audio` to choose kinds, `--max-file-size` for a
-limit in MiB (2048) and `--list-only` to see the list first. For a page
+limit in MiB (2048) and `--list-only` for the list alone. For a page
 that loads more as you scroll or click, add `--actions`. For several URLs,
 `--download-dir 'page-{n}'` gives each page its own directory.
 
 Streamed video (HLS or DASH playlists, and players that feed the video
-from a script) comes in pieces, not as one file. Playlists are reported as
-skipped. If any file fails, the exit code is 4 and the others are kept.
+from a script) comes in pieces, not as one file. Playlists are marked as
+such in the list. If any file fails, the exit code is 4 and the others are kept.
 Save only what you have the right to copy.
 
 ## Inspect or serve

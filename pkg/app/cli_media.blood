@@ -1,4 +1,7 @@
-/// `blood-browser media`: save the pictures, videos and sounds a page shows as files.
+/// `blood-browser media`: list the pictures, videos and sounds a page shows, and save the ones that are picked.
+///
+/// Nothing is saved that nobody asked for: a terminal shows the list and asks, `--pick` answers beforehand, and without
+/// either the list is all there is.
 ///
 /// The page only says what it shows and holds no right to write files. They are fetched afterwards, here, with the page's
 /// cookies and network settings, and go to disk as they arrive: a long video never has to fit in memory.
@@ -13,13 +16,17 @@ priv struct MediaPlan {
     kinds: Vec<str> = []
     max_bytes: u64 = 2_147_483_648
     list_only: bool = false
+    /// What `--pick` says, "" to ask.
+    pick: str = ""
 }
 
 @derive(std.Json)
 priv struct MediaFile {
     kind: str
     url: str
-    /// "listed", "saved", "skipped" or "failed".
+    /// Its place in the list, from 1: what `--pick` takes.
+    number: u64
+    /// "listed" when nobody picked it, else "saved", "skipped" or "failed". "picked" only on the way there.
     status: str
     file: str = ""
     bytes: u64 = 0
@@ -38,6 +45,11 @@ priv fn media_plan(m: cli.Matches) -> MediaPlan fails { ApiError } {
     let p = MediaPlan { dir: value(m, "download-dir", "media"), list_only: has(m, "list-only") }
     if p.dir == "" { fail bad("--download-dir needs a directory") }
     p.max_bytes = number(m, "max-file-size", MEDIA_FILE_MAX, 1, 1_048_576)? * 1_048_576
+    if has(m, "pick") {
+        p.pick = value(m, "pick", "").trim().ascii_lower_str()
+        if p.list_only { fail bad("choose --pick or --list-only") }
+        if picked(p.pick, std.u64.MAX).is_none() { fail bad("write --pick as numbers from the list, like 2 or 1,4-6, or all") }
+    }
     if has(m, "media-types") {
         for part in value(m, "media-types", "").split(",") {
             let kind = part.trim().ascii_lower_str()
@@ -46,6 +58,55 @@ priv fn media_plan(m: cli.Matches) -> MediaPlan fails { ApiError } {
         }
     }
     p
+}
+
+/// The ranges that "2", "1,4-6" or "all" name in a list of `count`, or `None` when it doesn't say or there is no such number.
+priv fn picked(text: str, count: u64) -> Option<Vec<(u64, u64)>> {
+    let out: Vec<(u64, u64)> = []
+    for part in text.replace(",", " ").split_whitespace() {
+        if part.ascii_lower_str() == "all" { out.push((1, count)); continue }
+        let ends = part.split("-")
+        if ends.len() > 2 { return .None }
+        let from = std.num.parse_u64(ends[0]) ?? return .None
+        let to = if ends.len() == 2 { std.num.parse_u64(ends[1]) ?? return .None } else { from }
+        if from == 0 || to < from || to > count { return .None }
+        out.push((from, to))
+    }
+    if out.is_empty() { .None } else { .Some(out) }
+}
+
+priv fn pick_files(mut files: Vec<MediaFile>, ranges: Vec<(u64, u64)>) {
+    for f in mut files {
+        if f.status == "listed" && ranges.any({ r => f.number >= r.0 && f.number <= r.1 }) { f.status = "picked" }
+    }
+}
+
+/// A line of the list: number, kind, file name and where it comes from.
+priv fn media_line(f: MediaFile) -> str {
+    let path = f.url[..f.url.find("?") ?? f.url.len()]
+    let name = base.own(path[(path.rfind("/") ?? 0)..]).replace("/", "")
+    if f.url == "data:" { name = "(written into the page)" } else if name == "" { name = "(no name)" }
+    if name.len() > 40 && name.is_char_boundary(37) { name = "${name[..37]}..." }
+    let host = if (try std.url.parse(f.url)) is .Ok(u) { u.host.clone() } else { "" }
+    let note = if f.reason == "" { "" } else { "  [can't be saved: ${f.reason}]" }
+    let at = "${f.number}"
+    while at.len() < 4 { at = " $at" }
+    "$at  ${f.kind}  $name  $host$note"
+}
+
+/// Show the list and ask until the answer makes sense. An empty one, or the end of input, picks nothing.
+priv fn ask_media(mut files: Vec<MediaFile>, page: str) needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln("\n${files.len()} media files on $page\n")
+    for f in files { std.sys.Stdio.eprintln(media_line(f)) }
+    loop {
+        std.sys.Stdio.eprintln("\nWhich ones do you want? Type numbers like 2 or 1,4-6, or all. Press Enter for none.")
+        let input = std.bytes.Bytes.new()
+        while (std.sys.Stdio.read_in(mut input) ?? 0) > 0 { if input.view_of().ends_with(b"\n") { break } }
+        let answer = std.text.from_utf8_lossy(input).trim().ascii_lower_str()
+        if answer == "" { return }
+        if picked(answer, files.len()) is .Some(ranges) { pick_files(mut files, ranges); return }
+        std.sys.Stdio.eprintln("Use numbers from 1 to ${files.len()}.")
+    }
 }
 
 /// The usual ending for a type, "" for one that isn't media.
@@ -124,7 +185,7 @@ priv fn media_end(mut files: Vec<MediaFile>, load: MediaLoad, status: str, reaso
     if status != "saved" { files[load.at].file = ""; files[load.at].bytes = 0 }
 }
 
-/// Fetch everything still "listed" in `files`, a few at a time.
+/// Fetch everything "picked" in `files`, a few at a time.
 priv fn media_fetch(mut io: net.Handle, plan: MediaPlan, dir: str, items: Vec<web.MediaItem>, mut files: Vec<MediaFile>) needs { std.sys.Fs } {
     let next: u64 = 0
     let loads: Vec<MediaLoad> = []
@@ -132,7 +193,7 @@ priv fn media_fetch(mut io: net.Handle, plan: MediaPlan, dir: str, items: Vec<we
         while next < items.len() && loads.len() < MEDIA_AT_ONCE {
             let at = next
             next += 1
-            if files[at].status != "listed" { continue }
+            if files[at].status != "picked" { continue }
             let dest: net.Dest = if items[at].kind == "image" { .Image } else { .Media }
             let id = io.start(net.Request { url: items[at].url.clone(), dest, referrer: items[at].page.clone(), stream: true })
             loads.push(MediaLoad { id, at })
@@ -199,14 +260,26 @@ priv fn save_media(b: Batch, n: u64, mut out: Output) -> u8 needs { std.sys.Host
     let plan: view MediaPlan = b.media
     if !plan.kinds.is_empty() { items.retain { x => plan.kinds.contains(x.kind) } }
     let files: Vec<MediaFile> = []
-    for x in items {
+    for i in 0..items.len() {
+        let x: view web.MediaItem = items[i]
         let shown = if x.url.starts_with("data:") { "data:" } else { x.url.clone() }
-        let f = MediaFile { kind: x.kind.clone(), url: shown, status: "listed" }
-        if x.url.starts_with("blob:") { f.status = "skipped"; f.reason = "made by the page's script, with no address of its own" }
-        else if web.stream_list(x.url) { f.status = "skipped"; f.reason = "a streamed video, which isn't one file" }
+        let f = MediaFile { kind: x.kind.clone(), url: shown, number: i + 1, status: "listed" }
+        if x.url.starts_with("blob:") { f.reason = "made by the page's script, with no address of its own" }
+        else if web.stream_list(x.url) { f.reason = "a streamed video, which isn't one file" }
         files.push(f)
     }
-    if !plan.list_only && !files.is_empty() {
+    let asking = !plan.list_only && plan.pick == "" && std.sys.Stdio.is_tty(0) && std.sys.Stdio.is_tty(2)
+    if asking && !files.is_empty() { ask_media(mut files, out.url) }
+    if plan.pick != "" && !files.is_empty() {
+        let .Some(ranges) = picked(plan.pick, if plan.pick == "all" { files.len() } else { std.num.max(files.len(), 1) }) else {
+            std.sys.Stdio.eprintln("blood-browser: page $n: --pick ${plan.pick}: the list has ${files.len()} files")
+            out.body = std.bytes.of_str(std.json.encode<MediaReport>(MediaReport { page: out.url.clone(), saved: 0, skipped: 0, failed: 0, files: move files }))
+            return 2
+        }
+        pick_files(mut files, ranges)
+    }
+    for f in mut files { if f.status == "picked" && f.reason != "" { f.status = "skipped" } }
+    if files.any({ f => f.status == "picked" }) {
         let dir = plan.dir.replace("{n}", "$n")
         std.sys.Fs.make_dir_all(dir)?
         let config = net_config(b.job) catch { web.LoadError { .. } => net.Config {} }
@@ -225,10 +298,24 @@ priv fn save_media(b: Batch, n: u64, mut out: Output) -> u8 needs { std.sys.Host
         match f.status { "saved" => r.saved += 1, "skipped" => r.skipped += 1, "failed" => r.failed += 1, _ => {} }
     }
     r.files = move files
-    if !plan.list_only {
+    let failed = r.failed > 0
+    // Someone who was asked reads the answer; a program gets the report.
+    if asking && !b.json && b.output == "-" && std.sys.Stdio.is_tty(1) {
+        let text = ""
+        for f in r.files {
+            match f.status {
+                "saved" => text.push("Saved ${f.file} (${f.bytes} bytes)\n")
+                "skipped" | "failed" => text.push("Not saved: number ${f.number}: ${f.reason}\n")
+                _ => {}
+            }
+        }
+        if r.files.is_empty() { text = "No images, videos or sounds on this page.\n" } else if text == "" { text = "Nothing saved.\n" }
+        out.body = std.bytes.of_str(text)
+        return if failed { 4 } else { 0 }
+    }
+    if r.saved + r.skipped + r.failed > 0 {
         std.sys.Stdio.eprintln("blood-browser: page $n: ${r.saved} saved, ${r.skipped} skipped, ${r.failed} failed")
     }
-    let failed = r.failed > 0
     out.body = std.bytes.of_str(std.json.encode<MediaReport>(r))
     if failed { 4 } else { 0 }
 }

@@ -46,13 +46,29 @@ test "files never replace what is there" {
     }
 }
 
+test "a pick is numbers, ranges or all, and only from the list" {
+    assert picked("2", 5) == .Some([(2, 2)]) && picked("1, 4-6 9", 9) == .Some([(1, 1), (4, 6), (9, 9)]) && picked("All", 3) == .Some([(1, 3)])
+    for bad in ["", " , ", "0", "6", "3-1", "4-6", "1-2-3", "-2", "2-", "x", "1;2"] { assert picked(bad, 5).is_none() }
+}
+
+priv fn listed_clip(n: u64, reason: str) -> MediaFile {
+    MediaFile { kind: "video", url: "https://a.test/x/clip$n.mp4?t=1", number: n, status: "listed", reason: base.own(reason) }
+}
+
+test "only what was picked is marked, and a list says what can't be saved" {
+    let files: Vec<MediaFile> = [listed_clip(1, ""), listed_clip(2, ""), listed_clip(3, "a stream")]
+    pick_files(mut files, [(2, 3)])
+    assert files[0].status == "listed" && files[1].status == "picked"
+    assert media_line(files[1]) == "   2  video  clip2.mp4  a.test" && media_line(files[2]).ends_with("[can't be saved: a stream]")
+}
+
 test "media options" {
     provide { std.sys.Host } {
-        let b = parse_batch(.Media, ["media", "a.test", "--media-types", "Image, video", "--max-file-size", "5", "--download-dir", "got/{n}", "--list-only"])?
-        assert b.media.kinds == ["image", "video"] && b.media.max_bytes == 5_242_880 && b.media.dir == "got/{n}" && b.media.list_only
+        let b = parse_batch(.Media, ["media", "a.test", "--media-types", "Image, video", "--max-file-size", "5", "--download-dir", "got/{n}", "--pick", "2,4-5"])?
+        assert b.media.kinds == ["image", "video"] && b.media.max_bytes == 5_242_880 && b.media.dir == "got/{n}" && b.media.pick == "2,4-5" && !b.media.list_only
         let bare = parse_batch(.Media, ["media", "a.test"])?
         assert bare.media.dir == "media" && bare.media.max_bytes == 2_147_483_648 && !bare.media.list_only && bare.job.session_jar.is_some()
-        for bad in [["--media-types", "gif"], ["--max-file-size", "0"], ["--download-dir", ""]] {
+        for bad in [["--media-types", "gif"], ["--max-file-size", "0"], ["--download-dir", ""], ["--pick", "last"], ["--pick", ""]] {
             let refused: Option<Batch> = try parse_batch(.Media, ["media", "a.test", bad[0].clone(), bad[1].clone()])
             assert refused.is_none()
         }

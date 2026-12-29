@@ -9,7 +9,7 @@ START HERE
   text URL                          Extract plain text for a quick pass
   html URL                          Save page markup
   links URL                         List links as JSON
-  media URL                         Save images, videos and sounds as files
+  media URL                         Pick images, videos and sounds to save
   metadata URL                      Read document metadata as JSON
   tables URL --format csv           Export tables as JSON or CSV
 
@@ -132,7 +132,8 @@ priv fn page_spec_with_intro(move intro: str) -> cli.Spec {
     option(mut s, "download-dir", "", "media: directory for the files (default media)")
     option(mut s, "media-types", "", "media: comma-separated image,video,audio (all)")
     option(mut s, "max-file-size", "", "media: largest file to save, in MiB (2048)")
-    flag(mut s, "list-only", "media: list what the page shows without saving it")
+    option(mut s, "pick", "", "media: save these numbers of the list without asking, like 2 or 1,4-6, or all")
+    flag(mut s, "list-only", "media: list what the page shows without asking or saving")
     option(mut s, "outputs", "", "render: comma-separated screenshot,markdown,html,text,data (data is what --script gives)")
     option(mut s, "cookie-jar", "", "Read and update a JSON cookie jar (one URL)")
     option(mut s, "clock-ms", "", "The date pages see, in Unix milliseconds, for repeatable runs")

@@ -7,7 +7,7 @@ The website's landing page is built from the two lists below, so keep each item 
 - **JavaScript.** Modern syntax with modules, promises, async functions and generators.
 - **Pages.** HTML, CSS with flexbox, grid, tables, 3D transforms and vertical text, web fonts, images and SVG.
 - **Output.** PNG and JPEG screenshots, Markdown, HTML, text, links, metadata, tables, PDF and structured extraction.
-- **Media files.** `media` saves the images, videos and sounds a page shows, except streamed video.
+- **Media files.** `media` lists the images, videos and sounds a page shows and saves the ones you pick, except streamed video.
 - **Actions.** Click, type, press, hover, select, scroll, wait and run scripts before reading a page.
 - **Network.** HTTP and HTTPS, cookies, compression, and HTTP, HTTPS and SOCKS5 proxies.
 - **Playwright and Puppeteer.** Common scripts run unmodified over the Chrome DevTools Protocol, with isolated script worlds, workers, popups and downloads.
