@@ -1,10 +1,12 @@
 name: Mac build
 # A program for Apple silicon Macs, as an artifact of the run. Publishes nothing. The Programs workflow builds
 # every system, but needs runners that a fork doesn't have.
+# Starts only on purpose, by moving the mac-build branch: git push origin media-command:mac-build
+# Always the same branch, because GitHub gives a run the caches of its own branch and the default one only.
 on:
   workflow_dispatch:
   push:
-    branches: [media-command]
+    branches: [mac-build]
 
 permissions:
   contents: read
@@ -21,6 +23,15 @@ jobs:
       - uses: actions/checkout@v7
         with:
           persist-credentials: false
+      # The compiler, and what it stored in earlier builds: it compiles only what changed since.
+      - id: store
+        uses: actions/cache/restore@v6
+        with:
+          path: |
+            ~/.blood
+            .blood
+          key: blood-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('workspace.blood') }}-${{ github.sha }}
+          restore-keys: blood-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('workspace.blood') }}-
       - name: Build
         timeout-minutes: 50
         run: |
@@ -41,6 +52,21 @@ jobs:
           name: blood-browser-macos-arm64
           path: ${{ runner.temp }}/out/
           retention-days: 30
+      # A repository has 10 GB for caches, so a store that has grown past 6 GB isn't saved again.
+      - name: Measure the store
+        id: size
+        run: |
+          mb=$(du -sm .blood | cut -f1)
+          echo "The store has $mb MB."
+          echo "mb=$mb" >>"$GITHUB_OUTPUT"
+      - uses: actions/cache/save@v6
+        if: steps.store.outputs.cache-hit != 'true' && fromJSON(steps.size.outputs.mb) < 6000
+        continue-on-error: true
+        with:
+          path: |
+            ~/.blood
+            .blood
+          key: ${{ steps.store.outputs.cache-primary-key }}
       - name: Check the program
         run: |
           node tests/smoke/smoke.mjs "$PROGRAM" --js
