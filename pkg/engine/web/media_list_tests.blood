@@ -1,0 +1,38 @@
+namespace web
+
+priv fn media_of_page(markup: str, script: str = "0") -> str fails { std.sys.IoError, ScriptError } {
+    let p = Page.open(net.Handle.offline()?, PageOptions { visuals: true, scripts: true, load_lazy: true, width: 800.0, height: 600.0 })
+    defer p.close()
+    let _ = p.set_content(markup, "https://media.test/dir/")
+    let _ = p.evaluate(script)?
+    let out = ""
+    for m in p.media() {
+        if !out.is_empty() { out.push(" ") }
+        out.push("${m.kind}:${m.url.replace("https://media.test/", "/")}")
+    }
+    out
+}
+
+test "pictures, videos and sounds are listed once each, in order" {
+    let cases = [
+        ("<img src=a.png><img src=a.png><img src=/b.png>", "image:/dir/a.png image:/b.png"),
+        ("<img srcset='s.png 100w, l.png 2000w' sizes=50px>", "image:/dir/s.png"),
+        ("<picture><source srcset=p.webp><img src=p.png></picture>", "image:/dir/p.webp"),
+        ("<video src=v.mp4 poster=c.jpg></video>", "video:/dir/v.mp4 image:/dir/c.jpg"),
+        ("<video><source src=v.m3u8><source src=v.webm></video>", "video:/dir/v.webm"),
+        ("<video><source src='v.m3u8?x=1'></video>", "video:/dir/v.m3u8?x=1"),
+        ("<audio><source src=s.ogg><source src=s.mp3></audio>", "audio:/dir/s.ogg"),
+        ("<img src=''><img><video></video><video src=' '></video>", ""),
+        ("<style>p{background:url(bg.png)}</style><p>x<img src=a.png>", "image:/dir/a.png image:/dir/bg.png")]
+    for c in cases { let got = media_of_page(c.0)?; assert "${c.0} gives $got" == "${c.0} gives ${c.1}" }
+}
+
+test "media that a script adds, and media inside a frame, count too" {
+    assert media_of_page("<p id=h>", "v=document.createElement('video');v.src='late.mp4';h.append(v);0")? == "video:/dir/late.mp4"
+    assert media_of_page("<iframe srcdoc='<img src=/in.png>'></iframe><img src=out.png>")? == "image:/in.png image:/dir/out.png"
+}
+
+test "a playlist is told from a file by its address" {
+    assert stream_list("https://a.test/x/Main.M3U8?t=1") && stream_list("https://a.test/x.mpd#t")
+    assert !stream_list("https://a.test/x.mp4?next=y.m3u8")
+}

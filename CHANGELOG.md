@@ -24,6 +24,8 @@ All notable changes to Blood Browser are documented in this file.
 
 ### Added
 
+- `media` saves the images, videos and sounds a page shows as files, with
+  `--download-dir`, `--media-types`, `--max-file-size` and `--list-only`.
 - `--urls-file` for page commands reads URLs from a text file, one per line, or
   from standard input with `-`.
 - GitHub community files: issue forms for bugs, features, and site

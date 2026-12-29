@@ -9,6 +9,7 @@ START HERE
   text URL                          Extract plain text for a quick pass
   html URL                          Save page markup
   links URL                         List links as JSON
+  media URL                         Save images, videos and sounds as files
   metadata URL                      Read document metadata as JSON
   tables URL --format csv           Export tables as JSON or CSV
 
@@ -128,6 +129,10 @@ priv fn page_spec_with_intro(move intro: str) -> cli.Spec {
     option(mut s, "script", "", "JavaScript source for eval, or @FILE (@- for stdin)")
     option(mut s, "spec", "", "Extraction specification as JSON, or @FILE (@- for stdin)")
     option(mut s, "actions", "", "Ordered actions as a JSON array, or @FILE (@- for stdin)")
+    option(mut s, "download-dir", "", "media: directory for the files (default media)")
+    option(mut s, "media-types", "", "media: comma-separated image,video,audio (all)")
+    option(mut s, "max-file-size", "", "media: largest file to save, in MiB (2048)")
+    flag(mut s, "list-only", "media: list what the page shows without saving it")
     option(mut s, "outputs", "", "render: comma-separated screenshot,markdown,html,text,data (data is what --script gives)")
     option(mut s, "cookie-jar", "", "Read and update a JSON cookie jar (one URL)")
     option(mut s, "clock-ms", "", "The date pages see, in Unix milliseconds, for repeatable runs")
@@ -202,6 +207,7 @@ priv struct Batch {
     output: str
     synced: bool
     jar: str = ""
+    media: MediaPlan
     json: bool
     width: u64
 }
@@ -263,7 +269,10 @@ priv fn batch(what: What, m: cli.Matches) -> Batch needs { std.sys.Fs, std.sys.S
     if urls.len() > 1 && output != "-" && !output.contains("{n}") { fail bad("use {n} in --output for multiple URLs") }
     let width = number(m, "concurrency", 4, 1, 64)?
     let json = r.json || r.job.timings || (urls.len() > 1 && output == "-")
-    Batch { job: move r.job, urls, output, synced: has(m, "sync"), json, width }
+    let media = if what is .Media { media_plan(m)? } else { MediaPlan {} }
+    // The files are fetched after the page has closed, as the visitor it was.
+    if what is .Media { r.job.session_jar = .Some([]) }
+    Batch { job: move r.job, media, urls, output, synced: has(m, "sync"), json, width }
 }
 
 priv fn page_exit(kind: FailKind) -> u8 {
@@ -310,9 +319,10 @@ priv fn emit(b: Batch, n: u64, move o: Output) -> u8 needs { std.sys.Host, std.o
 priv fn parse_batch(what: What, args: Vec<str>) -> Batch needs { std.sys.Fs, std.sys.Stdio } fails { ApiError, cli.Usage, std.sys.IoError } {
     if args.len() == 2 && !args[1].starts_with("-") {
         let job = Job { what, url: tidy_url(args[1])?, native_depth: NATIVE_DEPTH }
+        if what is .Media { job.session_jar = .Some([]) }
         check_job(job)?
         let urls: Vec<str> = [job.url.clone()]
-        return Batch { job: move job, urls, output: "-", synced: false, json: false, width: 4 }
+        return Batch { job: move job, media: MediaPlan {}, urls, output: "-", synced: false, json: false, width: 4 }
     }
     let m = cli.matches(page_spec(), args.slice(1, args.len()))?
     let b = batch(what, m)?
@@ -333,7 +343,7 @@ priv fn parse_batch(what: What, args: Vec<str>) -> Batch needs { std.sys.Fs, std
 /// can start a server. A native command may contain a flag as a literal.
 priv fn chrome_pdf_args(args: Vec<str>) -> Option<Vec<str>> fails { ApiError } {
     let first = args.get(0) ?? return .None
-    if what_of(first).is_some() || first is "serve" | "help" | "doctor" | "version" | "reference" { return .None }
+    if command_what(first).is_some() || first is "serve" | "help" | "doctor" | "version" | "reference" { return .None }
     let output: Option<str> = .None
     let header = true
     let flag = "--print-to-pdf="
@@ -402,6 +412,9 @@ priv fn chrome_network(args: Vec<str>) -> CdpPageConfig fails { ApiError } {
     c.page.clone()
 }
 
+/// What a command makes. `media` writes files, which the service has no place for.
+priv fn command_what(name: str) -> Option<What> { if name == "media" { .Some(.Media) } else { what_of(name) } }
+
 priv fn command(args: Vec<str>, entered: u64) -> u8 needs { std.sys.Host, std.tasks.Tasks, Sys, std.os.Libc, std.sys.ProcSys } fails { ApiError, cli.Usage, std.sys.IoError } {
     let cmd = args.get(0) ?? "help"
     match cmd {
@@ -415,7 +428,7 @@ priv fn command(args: Vec<str>, entered: u64) -> u8 needs { std.sys.Host, std.ta
         "help" | "--help" | "-h" => { let _ = cli.matches(page_spec_with_intro(color_help()), ["--help"])?; return 0 }
         _ => ()
     }
-    let what = what_of(cmd) ?? fail bad("unknown command: $cmd")
+    let what = command_what(cmd) ?? fail bad("unknown command: $cmd")
     run_batch(parse_batch(what, args)?, entered)?
 }
 
@@ -433,7 +446,8 @@ priv fn run_batch(b: Batch, entered: u64) -> u8 needs { std.sys.Host, std.tasks.
             f.commit()?
         }
         if b.job.timings { out.timings.push(Timing { stage: "cli setup", us: setup_us }) }
-        let code = emit(b, 1, move out)?
+        let files: u8 = if b.job.what is .Media { save_media(b, 1, mut out)? } else { 0 }
+        let code = std.num.max(files, emit(b, 1, move out)?)
         // Opt-in CLI-only monotonic timestamps. Keep absolute clocks out
         // of the service and out of the usual JSON duration fields.
         if b.job.timings && std.sys.Env.var("BLOOD_TRACE_CLI") == .Some("1") {
@@ -451,6 +465,7 @@ priv fn run_batch(b: Batch, entered: u64) -> u8 needs { std.sys.Host, std.tasks.
             let deadline = std.perf.now_ns() + job.timeout_ms * 1_000_000
             let out = render(job)
             if std.perf.now_ns() >= deadline { out = Output.failed(.Timeout, "page deadline exceeded") }
+            if b.job.what is .Media { code = std.num.max(code, save_media(b, i + 1, mut out)?) }
             code = std.num.max(code, emit(b, i + 1, move out)?)
         }
         return code

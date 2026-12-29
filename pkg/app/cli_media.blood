@@ -1,0 +1,234 @@
+/// `blood-browser media`: save the pictures, videos and sounds a page shows as files.
+///
+/// The page only says what it shows and holds no right to write files. They are fetched afterwards, here, with the page's
+/// cookies and network settings, and go to disk as they arrive: a long video never has to fit in memory.
+namespace app
+
+priv const MEDIA_AT_ONCE: u64 = 6
+/// In MiB, for one file.
+priv const MEDIA_FILE_MAX: u64 = 2048
+
+priv struct MediaPlan {
+    dir: str = "media"
+    kinds: Vec<str> = []
+    max_bytes: u64 = 2_147_483_648
+    list_only: bool = false
+}
+
+@derive(std.Json)
+priv struct MediaFile {
+    kind: str
+    url: str
+    /// "listed", "saved", "skipped" or "failed".
+    status: str
+    file: str = ""
+    bytes: u64 = 0
+    content_type: str = ""
+    /// Why there is no file.
+    reason: str = ""
+}
+
+@derive(std.Json)
+priv struct MediaReport { page: str, saved: u64, skipped: u64, failed: u64, files: Vec<MediaFile> }
+
+/// A file on its way: the request, the entry of the report, and where its bytes go until it is whole.
+priv struct MediaLoad { id: net.ReqId, at: u64, part: str = "", path: str = "" }
+
+priv fn media_plan(m: cli.Matches) -> MediaPlan fails { ApiError } {
+    let p = MediaPlan { dir: value(m, "download-dir", "media"), list_only: has(m, "list-only") }
+    if p.dir == "" { fail bad("--download-dir needs a directory") }
+    p.max_bytes = number(m, "max-file-size", MEDIA_FILE_MAX, 1, 1_048_576)? * 1_048_576
+    if has(m, "media-types") {
+        for part in value(m, "media-types", "").split(",") {
+            let kind = part.trim().ascii_lower_str()
+            if !(kind is "image" | "video" | "audio") { fail bad("--media-types takes image, video and audio, with commas between") }
+            p.kinds.push(kind)
+        }
+    }
+    p
+}
+
+/// The usual ending for a type, "" for one that isn't media.
+priv fn media_ending(kind: str) -> str {
+    match kind {
+        "image/jpeg" | "image/jpg" | "image/pjpeg" => ".jpg", "image/png" | "image/x-png" => ".png", "image/gif" => ".gif"
+        "image/webp" => ".webp", "image/avif" => ".avif", "image/svg+xml" => ".svg", "image/bmp" | "image/x-ms-bmp" => ".bmp"
+        "image/x-icon" | "image/vnd.microsoft.icon" => ".ico", "image/tiff" => ".tiff", "image/heic" => ".heic", "image/jxl" => ".jxl"
+        "video/mp4" | "video/x-m4v" => ".mp4", "video/webm" => ".webm", "video/ogg" => ".ogv", "video/quicktime" => ".mov"
+        "video/x-matroska" => ".mkv", "video/mpeg" => ".mpg", "video/mp2t" => ".ts", "video/x-msvideo" => ".avi", "video/x-flv" => ".flv", "video/3gpp" => ".3gp"
+        "audio/mpeg" | "audio/mp3" => ".mp3", "audio/mp4" | "audio/x-m4a" => ".m4a", "audio/aac" => ".aac", "audio/ogg" | "application/ogg" => ".ogg"
+        "audio/opus" => ".opus", "audio/wav" | "audio/x-wav" | "audio/wave" => ".wav", "audio/flac" | "audio/x-flac" => ".flac", "audio/webm" => ".weba"
+        _ => ""
+    }
+}
+
+priv fn has_media_ending(name: str) -> bool {
+    let low = name.ascii_lower_str()
+    for e in [".jpg", ".jpeg", ".jfif", ".png", ".apng", ".gif", ".webp", ".avif", ".svg", ".bmp", ".ico", ".tif", ".tiff", ".heic", ".jxl",
+        ".mp4", ".m4v", ".webm", ".ogv", ".mov", ".mkv", ".mpg", ".mpeg", ".ts", ".avi", ".flv", ".3gp",
+        ".mp3", ".m4a", ".aac", ".ogg", ".oga", ".opus", ".wav", ".flac", ".weba"] {
+        if low.len() > e.len() && low.ends_with(e) { return true }
+    }
+    false
+}
+
+/// A name for the answer, or why it isn't a file to keep. The server's own name is a suggestion: it never chooses the
+/// directory, and always ends as media does.
+priv fn media_name(head: net.Head, item: web.MediaItem) -> (str, str) {
+    if head.status >= 400 { return ("", "HTTP ${head.status}") }
+    let kind = web.essence(web.header(head, "content-type"))
+    if kind.contains("mpegurl") || kind.contains("dash+xml") { return ("", "stream") }
+    let inline = item.url.starts_with("data:")
+    let name = if inline { item.kind.clone() } else { suggested_name(head, item.url, "") }
+    for c in [":", "*", "?", "\"", "<", ">", "|"] { name = name.replace(c, "_") }
+    if name == "download" { name = item.kind.clone() }
+    let ending = media_ending(kind)
+    let known = has_media_ending(name)
+    let typed = kind.starts_with("image/") || kind.starts_with("video/") || kind.starts_with("audio/") || ending != ""
+    // Servers that don't know better call a file a stream of octets.
+    let vague = kind is "" | "application/octet-stream" | "binary/octet-stream" | "application/x-download" | "application/force-download"
+    if !typed && !(vague && known) { return ("", "the server sent ${if kind == "" { "an unknown type" } else { kind }}, not media") }
+    if !known { name = "$name$ending" }
+    (name, "")
+}
+
+/// Reserve a name in `dir` that nothing has yet. Gives the file to fill and the name it gets when whole.
+priv fn media_place(dir: str, name: str) -> (str, str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let dot = name.rfind(".") ?? name.len()
+    for i in 0..10000 {
+        let leaf = if i == 0 { name.clone() } else { "${name[..dot]} ($i)${name[dot..]}" }
+        let path = std.path.join(dir, leaf)
+        if std.sys.Fs.exists(path)? { continue }
+        let part = "$path.part"
+        let fd = std.sys.Fs.open(part, .CreateNew) catch {
+            std.sys.IoError { kind, .. } if kind is .Exists => continue
+            err => fail err
+        }
+        std.sys.Fs.close(move fd)?
+        return (part, path)
+    }
+    fail std.sys.io(.Exists, std.path.join(dir, name))
+}
+
+priv fn media_append(part: str, bytes: [u8]) needs { std.sys.Fs } fails { std.sys.IoError } {
+    if bytes.is_empty() { return }
+    let fd = std.sys.Fs.open(part, .Append)?
+    std.sys.Fs.write_all(fd, bytes) catch { err => { std.sys.Fs.close_quiet(move fd); fail err } }
+    std.sys.Fs.close(move fd)?
+}
+
+priv fn media_end(mut files: Vec<MediaFile>, load: MediaLoad, status: str, reason: str) needs { std.sys.Fs } {
+    if status != "saved" && load.part != "" { let _ = try std.sys.Fs.remove(load.part) }
+    files[load.at].status = base.own(status)
+    files[load.at].reason = base.own(reason)
+    if status != "saved" { files[load.at].file = ""; files[load.at].bytes = 0 }
+}
+
+/// Fetch everything still "listed" in `files`, a few at a time.
+priv fn media_fetch(mut io: net.Handle, plan: MediaPlan, dir: str, items: Vec<web.MediaItem>, mut files: Vec<MediaFile>) needs { std.sys.Fs } {
+    let next: u64 = 0
+    let loads: Vec<MediaLoad> = []
+    loop {
+        while next < items.len() && loads.len() < MEDIA_AT_ONCE {
+            let at = next
+            next += 1
+            if files[at].status != "listed" { continue }
+            let dest: net.Dest = if items[at].kind == "image" { .Image } else { .Media }
+            let id = io.start(net.Request { url: items[at].url.clone(), dest, referrer: items[at].page.clone(), stream: true })
+            loads.push(MediaLoad { id, at })
+        }
+        if loads.is_empty() { return }
+        let .Some(event) = io.next(1_000_000_000) else {
+            if !io.rx.is_closed() { continue }
+            for l in loads { media_end(mut files, l, "failed", "the network stopped") }
+            return
+        }
+        let id = match event { .Head { id, .. } | .Data { id, .. } | .Done { id, .. } | .Failed { id, .. } => id, _ => continue }
+        let i = loads.find_index({ l => l.id == id }) ?? continue
+        let at = loads[i].at
+        match event {
+            .Head { head, .. } => {
+                let (name, why) = media_name(head, items[at])
+                if why != "" {
+                    io.cancel(id)
+                    if why == "stream" { media_end(mut files, loads[i], "skipped", "a streamed video, which isn't one file") }
+                    else { media_end(mut files, loads[i], "failed", why) }
+                    let _ = try loads.swap_remove(i)
+                    continue
+                }
+                files[at].content_type = web.essence(web.header(head, "content-type"))
+                let placed = try media_place(dir, name)
+                if move placed is .Ok(p) {
+                    loads[i].part = p.0
+                    loads[i].path = p.1
+                    continue
+                }
+                io.cancel(id)
+                media_end(mut files, loads[i], "failed", "couldn't create a file in $dir")
+                let _ = try loads.swap_remove(i)
+            }
+            .Data { bytes, .. } | .Done { bytes, .. } => {
+                let last = event is .Done { .. }
+                let ok = loads[i].part != "" && (try media_append(loads[i].part, bytes)).is_ok()
+                files[at].bytes += bytes.len()
+                if ok && !last { continue }
+                if !last { io.cancel(id) }
+                if !ok { media_end(mut files, loads[i], "failed", "couldn't write to $dir") }
+                else if files[at].bytes == 0 { media_end(mut files, loads[i], "failed", "the file is empty") }
+                else if (try std.sys.Fs.rename(loads[i].part, loads[i].path)).is_err() { media_end(mut files, loads[i], "failed", "couldn't write to $dir") }
+                else {
+                    files[at].file = loads[i].path.clone()
+                    media_end(mut files, loads[i], "saved", "")
+                }
+                let _ = try loads.swap_remove(i)
+            }
+            .Failed { kind, message, .. } => {
+                let why = if kind is .TooLarge { "larger than --max-file-size (${plan.max_bytes / 1_048_576} MiB)" } else { message.clone() }
+                media_end(mut files, loads[i], "failed", why)
+                let _ = try loads.swap_remove(i)
+            }
+            _ => {}
+        }
+    }
+}
+
+/// Turn the list a page gave into files and a report, which takes its place in `out`. The exit code for the files alone.
+priv fn save_media(b: Batch, n: u64, mut out: Output) -> u8 needs { std.sys.Host, std.tasks.Tasks } fails { std.sys.IoError } {
+    if !out.ok() { return 0 }
+    let items = std.json.decode_bytes<Vec<web.MediaItem>>(out.body) ?? []
+    let plan: view MediaPlan = b.media
+    if !plan.kinds.is_empty() { items.retain { x => plan.kinds.contains(x.kind) } }
+    let files: Vec<MediaFile> = []
+    for x in items {
+        let shown = if x.url.starts_with("data:") { "data:" } else { x.url.clone() }
+        let f = MediaFile { kind: x.kind.clone(), url: shown, status: "listed" }
+        if x.url.starts_with("blob:") { f.status = "skipped"; f.reason = "made by the page's script, with no address of its own" }
+        else if web.stream_list(x.url) { f.status = "skipped"; f.reason = "a streamed video, which isn't one file" }
+        files.push(f)
+    }
+    if !plan.list_only && !files.is_empty() {
+        let dir = plan.dir.replace("{n}", "$n")
+        std.sys.Fs.make_dir_all(dir)?
+        let config = net_config(b.job) catch { web.LoadError { .. } => net.Config {} }
+        config.max_body = plan.max_bytes
+        config.cache_bytes = 0
+        let jar = std.mem.take(mut out.session_jar) ?? []
+        net.with_io(config, { move io =>
+            io.send(.LoadCookies(jar.clone()))
+            media_fetch(mut io, plan, dir, items, mut files)
+            io.close()
+        })
+        if b.jar != "" { out.session_jar = .Some(jar) }
+    }
+    let r = MediaReport { page: out.url.clone(), saved: 0, skipped: 0, failed: 0, files: [] }
+    for f in files {
+        match f.status { "saved" => r.saved += 1, "skipped" => r.skipped += 1, "failed" => r.failed += 1, _ => {} }
+    }
+    r.files = move files
+    if !plan.list_only {
+        std.sys.Stdio.eprintln("blood-browser: page $n: ${r.saved} saved, ${r.skipped} skipped, ${r.failed} failed")
+    }
+    let failed = r.failed > 0
+    out.body = std.bytes.of_str(std.json.encode<MediaReport>(r))
+    if failed { 4 } else { 0 }
+}

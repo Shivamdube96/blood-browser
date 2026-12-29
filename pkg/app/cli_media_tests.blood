@@ -1,0 +1,61 @@
+namespace app
+
+priv fn media_head(status: u16, kind: str, extra: str = "") -> net.Head {
+    let headers: Vec<net.Header> = []
+    if kind != "" { headers.push(net.Header { name: "content-type", value: base.own(kind) }) }
+    if extra != "" { headers.push(net.Header { name: "content-disposition", value: base.own(extra) }) }
+    net.Head { status, status_text: "", url: "", redirected: false, headers, protocol: "http/1.1" }
+}
+
+priv fn media_named(kind: str, url: str, extra: str = "") -> str {
+    let item = web.MediaItem { kind: "image", url: base.own(url), page: "https://a.test/" }
+    let (name, why) = media_name(media_head(200, kind, extra), item)
+    if why == "" { name } else { "!$why" }
+}
+
+test "saved files have the server's name and an ending that fits" {
+    assert media_named("image/png", "https://a.test/x/cat.png?v=2") == "cat.png"
+    assert media_named("image/webp", "https://a.test/cat.jpg") == "cat.jpg"
+    assert media_named("image/jpeg", "https://a.test/photo.php?id=3") == "photo.php.jpg"
+    assert media_named("video/mp4; codecs=avc1", "https://a.test/watch") == "watch.mp4"
+    assert media_named("image/png", "https://a.test/") == "image.png"
+    assert media_named("image/svg+xml", "data:image/svg+xml,<svg/>") == "image.svg"
+    assert media_named("", "https://a.test/clip.MP4") == "clip.MP4"
+    assert media_named("image/png", "https://a.test/x", "attachment; filename=\"../../run.sh\"") == ".._.._run.sh.png"
+}
+
+test "an answer that isn't media is not kept" {
+    assert media_named("text/html; charset=utf-8", "https://a.test/cat.png") == "!the server sent text/html, not media"
+    assert media_named("application/octet-stream", "https://a.test/setup.exe").starts_with("!")
+    assert media_named("application/vnd.apple.mpegurl", "https://a.test/live") == "!stream"
+    assert media_name(media_head(404, "image/png"), web.MediaItem { kind: "image", url: "https://a.test/a.png", page: "" }).1 == "HTTP 404"
+}
+
+test "files never replace what is there" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("browser-media")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir = base.own(tmp.path())
+        std.sys.Fs.write(tmp.join("cat.png")?, b"mine")?
+        let first = media_place(dir, "cat.png")?
+        let second = media_place(dir, "cat.png")?
+        assert first.1.ends_with("/cat (1).png") && second.1.ends_with("/cat (2).png") && first.0 == "${first.1}.part"
+        media_append(first.0, b"ab")?
+        media_append(first.0, b"cd")?
+        assert std.sys.Fs.read(first.0)? == b"abcd" && std.sys.Fs.read(tmp.join("cat.png")?)? == b"mine"
+    }
+}
+
+test "media options" {
+    provide { std.sys.Host } {
+        let b = parse_batch(.Media, ["media", "a.test", "--media-types", "Image, video", "--max-file-size", "5", "--download-dir", "got/{n}", "--list-only"])?
+        assert b.media.kinds == ["image", "video"] && b.media.max_bytes == 5_242_880 && b.media.dir == "got/{n}" && b.media.list_only
+        let bare = parse_batch(.Media, ["media", "a.test"])?
+        assert bare.media.dir == "media" && bare.media.max_bytes == 2_147_483_648 && !bare.media.list_only && bare.job.session_jar.is_some()
+        for bad in [["--media-types", "gif"], ["--max-file-size", "0"], ["--download-dir", ""]] {
+            let refused: Option<Batch> = try parse_batch(.Media, ["media", "a.test", bad[0].clone(), bad[1].clone()])
+            assert refused.is_none()
+        }
+        assert command_what("media") is .Some(.Media) && what_of("media").is_none()
+    }
+}

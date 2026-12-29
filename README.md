@@ -102,6 +102,7 @@ batch is ready, or keep the default.
 | Get the HTML | `blood-browser html example.com` |
 | Get clean Markdown | `blood-browser markdown example.com` |
 | List the links | `blood-browser links example.com` |
+| Save its images, videos and sounds | `blood-browser media example.com --download-dir files` |
 | Pull out just the data you want | `blood-browser extract example.com --spec '{"about":"p"}'` |
 | Run JavaScript on the page | `blood-browser eval example.com --script 'document.title'` |
 | Take a full-page screenshot | `blood-browser screenshot example.com --full-page -o page.png` |

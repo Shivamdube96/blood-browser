@@ -11,6 +11,7 @@ Use a quoted URL to fetch a page or `--html` for literal input.
 | Read words | `text` | Plain text |
 | Inspect the live DOM | `html` | Serialized markup |
 | List destinations | `links` | JSON array |
+| [Save media files](#save-media) | `media` | Files and a JSON report |
 | Read document details | `metadata` | JSON object |
 | [Collect records](/docs/guides/extraction) | `extract` | JSON shaped by the spec |
 | Export tables | `tables` | JSON or CSV |
@@ -44,6 +45,29 @@ The HTTP equivalent takes an `outputs` array at `/v1/render`.
 Use `--json` for a result envelope or `--timings` to include microseconds
 per stage. For [multiple URLs](/docs/guides/parallel) read ordered JSON
 Lines. Check stderr and the [exit code](/docs/errors).
+
+## Save media
+
+```sh
+blood-browser media example.com --download-dir files
+```
+
+This opens the page, then saves what it shows: images (including
+backgrounds and those a script adds), video posters, and the files behind
+`<video>` and `<audio>`, also inside frames. Files go to `media` unless
+`--download-dir` names another directory, and never replace existing ones.
+The JSON report on standard output lists each address with its file, or
+the reason there is none.
+
+Use `--media-types video,audio` to choose kinds, `--max-file-size` for a
+limit in MiB (2048) and `--list-only` to see the list first. For a page
+that loads more as you scroll or click, add `--actions`. For several URLs,
+`--download-dir 'page-{n}'` gives each page its own directory.
+
+Streamed video (HLS or DASH playlists, and players that feed the video
+from a script) comes in pieces, not as one file. Playlists are reported as
+skipped. If any file fails, the exit code is 4 and the others are kept.
+Save only what you have the right to copy.
 
 ## Inspect or serve
 

@@ -22,7 +22,7 @@ priv fn batch_step(mut p: Pool, done: u64) -> BatchStep {
 }
 
 /// A sliding window bounds both process count and out-of-order results behind a slow URL.
-priv fn many(b: Batch) -> u8 needs { std.sys.Host, std.os.Libc, std.sys.ProcSys, Sys } fails { std.sys.IoError } {
+priv fn many(b: Batch) -> u8 needs { std.sys.Host, std.tasks.Tasks, std.os.Libc, std.sys.ProcSys, Sys } fails { std.sys.IoError } {
     let poller = std.sys.Poll.open()?
     defer { std.sys.Poll.close(mut poller) ?? () }
     let width = std.num.min(b.width, b.urls.len())
@@ -31,6 +31,7 @@ priv fn many(b: Batch) -> u8 needs { std.sys.Host, std.os.Libc, std.sys.ProcSys,
     let next: u64 = 0
     let done: u64 = 0
     let code: u8 = 0
+    let listed: Vec<Output> = []
     let events: Vec<std.sys.PollEvent> = []
     while done < b.urls.len() {
         p.tick(mut poller)
@@ -45,6 +46,8 @@ priv fn many(b: Batch) -> u8 needs { std.sys.Host, std.os.Libc, std.sys.ProcSys,
         match move batch_step(mut p, done) {
             .Print(f) => {
                 done += 1
+                // Fetching files here would leave the other pages unattended until past their deadlines.
+                if b.job.what is .Media { listed.push(as_output(f.end)); continue }
                 code = std.num.max(code, emit(b, done, as_output(f.end))?)
                 continue
             }
@@ -57,6 +60,11 @@ priv fn many(b: Batch) -> u8 needs { std.sys.Host, std.os.Libc, std.sys.ProcSys,
         events.clear()
         let _ = std.sys.Poll.wait(mut poller, mut events, p.pause())?
         for e in events { p.on_event(mut poller, e) }
+    }
+    for i in 0..listed.len() {
+        let out = std.mem.replace(mut listed[i], Output {})
+        code = std.num.max(code, save_media(b, i + 1, mut out)?)
+        code = std.num.max(code, emit(b, i + 1, move out)?)
     }
     code
 }

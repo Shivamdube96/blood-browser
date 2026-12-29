@@ -1,0 +1,97 @@
+/// The pictures, videos and sounds a page shows, by address, for `blood-browser media`.
+///
+/// Nothing is loaded here. Pictures are what the page chose and asked for; a video or a sound is never
+/// fetched to show a page, so its address comes from its element.
+namespace web
+
+@derive(std.Json, Eq)
+pub struct MediaItem {
+    /// "image", "video" or "audio".
+    pub kind: str
+    pub url: str
+    /// The document that shows it, which is what a server is told as the referrer.
+    pub page: str
+}
+
+/// In the order of the document, frames where they stand, then pictures that only styles or scripts name.
+/// With a `root`, just what is inside it. An address counts once.
+pub fn Page.media(mut p: Page, root: Option<base.NodeId> = .None) -> Vec<MediaItem> {
+    let seen: Set<str> = Set.new()
+    let out: Vec<MediaItem> = []
+    let home = p.host.at
+    media_in(mut p.host, root ?? p.host.doc.root, mut seen, mut out)
+    p.host.enter(home)
+    if root.is_some() { return out }
+    let page = p.host.doc.url.clone()
+    for s in p.host.images {
+        // Small pictures written into a style sheet are part of the sheet, not files.
+        if s.url.starts_with("data:") { continue }
+        add_media(mut seen, mut out, "image", s.url, page)
+    }
+    out
+}
+
+priv fn add_media(mut seen: Set<str>, mut out: Vec<MediaItem>, kind: str, url: str, page: str) {
+    if url.is_empty() || !seen.insert(url.clone()) { return }
+    out.push(MediaItem { kind: base.own(kind), url: base.own(url), page: base.own(page) })
+}
+
+priv fn media_in(mut h: Host, root: base.NodeId, mut seen: Set<str>, mut out: Vec<MediaItem>) {
+    let here = h.at
+    // Style sheets may have named pictures since they were last looked at.
+    if h.o.visuals { let _ = style_images(mut h) }
+    let page = h.doc.url.clone()
+    let n = root
+    while n.is_some() {
+        if h.doc.is_element(n, base.atom.IMG) {
+            add_media(mut seen, mut out, "image", shown_picture(h, n), page)
+        } else if h.doc.is_element(n, base.atom.VIDEO) || h.doc.is_element(n, base.atom.AUDIO) {
+            let video = h.doc.is_element(n, base.atom.VIDEO)
+            add_media(mut seen, mut out, if video { "video" } else { "audio" }, played_source(h, n), page)
+            if video && h.doc.attr(n, base.atom.POSTER) is .Some(poster) && !poster.trim().is_empty() {
+                add_media(mut seen, mut out, "image", h.resolve(poster) ?? "", page)
+            }
+        }
+        if h.view.frames.lookup(n.ix) is .Some(child) && child != here && child < h.documents() {
+            h.enter(child)
+            let top = h.doc.root
+            media_in(mut h, top, mut seen, mut out)
+            h.enter(here)
+        }
+        n = h.doc.next_in(n, root)
+    }
+}
+
+/// What an `<img>` shows, or would once it is scrolled to.
+priv fn shown_picture(h: Host, n: base.NodeId) -> str {
+    if h.view.images.lookup(n.ix) is .Some(use) && use.ix.to_u64() < h.images.len() { return h.images[use.ix].url.clone() }
+    let .Some(s) = source_of(h, n) else { return "" }
+    if s.0.trim().is_empty() { return "" }
+    h.resolve(s.0) ?? ""
+}
+
+/// `src`, or the first `<source>` that is a file of its own rather than the list of a stream.
+priv fn played_source(h: Host, n: base.NodeId) -> str {
+    let own = attr_or_empty(h.doc, n, base.atom.SRC).trim()
+    if !own.is_empty() { return h.resolve(own) ?? "" }
+    let first = ""
+    let child = h.doc.at(n).first
+    while child.is_some() {
+        let at = child
+        child = h.doc.at(child).next
+        if !h.doc.is_element(at, base.atom.SOURCE) { continue }
+        let src = attr_or_empty(h.doc, at, base.atom.SRC).trim()
+        if src.is_empty() { continue }
+        let url = h.resolve(src) ?? continue
+        if !stream_list(url) { return url }
+        if first.is_empty() { first = url }
+    }
+    first
+}
+
+/// Whether `url` names an HLS or DASH playlist: a list of pieces, not the video itself.
+pub fn stream_list(url: str) -> bool {
+    let end = url.find("?") ?? url.find("#") ?? url.len()
+    let path = lower(url[..end])
+    path.ends_with(".m3u8") || path.ends_with(".mpd")
+}

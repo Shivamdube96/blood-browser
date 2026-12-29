@@ -146,7 +146,7 @@ priv fn render_pooled(job:Job, timezone:str, move io:net.Handle, mut cache:web.W
 priv const NATIVE_DEPTH: u32 = if std.os.target() is .Windows { 92 } else { 640 }
 
 priv fn page_options(job: Job) -> web.PageOptions {
-    let shot = job.what is .Screenshot | .Pdf || (job.what is .Render && (job.outputs.is_empty() || job.outputs.contains(.Screenshot)))
+    let shot = job.what is .Screenshot | .Pdf | .Media || (job.what is .Render && (job.outputs.is_empty() || job.outputs.contains(.Screenshot)))
     // A caller's script may read sizes, use images or look into frames: it needs them as much as a picture does.
     let probing = job.what is .Evaluate || (job.what is .Render && job.outputs.contains(.Evaluate))
     let size = base.Size { w:job.width.to_f32(),h:job.height.to_f32() }
@@ -164,7 +164,7 @@ priv fn page_options(job: Job) -> web.PageOptions {
         width: size.w, height: size.h, scale: if job.what is .Pdf { 1.0 } else { job.scale.to_f32() }
         dark: job.dark, lcd_text: job.lcd_text, reduced_motion: job.reduced_motion, print: job.print_media || job.what is .Pdf, scripts: job.scripts
         observe_wait: !job.actions.is_empty() || job.advance_ms != 0 || job.delay_ms != 0 || !job.wait_function.is_empty() || !job.wait_selector.is_empty()
-        settle_ms: job.settle_ms, timings: job.timings, visuals: shot || probing, load_lazy: job.full_page || job.clip.is_some() || !job.selector.is_empty() || !job.actions.is_empty() || job.what is .Pdf, styles: job.scripts || !(job.what is .Html | .Metadata)
+        settle_ms: job.settle_ms, timings: job.timings, visuals: shot || probing, load_lazy: job.full_page || job.clip.is_some() || !job.selector.is_empty() || !job.actions.is_empty() || job.what is .Pdf | .Media, styles: job.scripts || !(job.what is .Html | .Metadata)
     }
 }
 
@@ -285,6 +285,10 @@ priv fn one_output(mut page: web.Page, job: Job, what: What, until: u64) -> Outp
             let text = if job.selector.is_empty() { page.html() } else { page.outer_html(page.find(job.selector)?) }
             page.host.clock.mark("serialize")
             text_output("text/html; charset=utf-8", text)
+        }
+        .Media => {
+            let root: Option<base.NodeId> = if job.selector.is_empty() { .None } else { .Some(page.find(job.selector)?) }
+            text_output("application/json", std.json.encode<Vec<web.MediaItem>>(page.media(root)))
         }
         .Render => bundle(mut page, job, until)?
         .Pdf => print_page(mut page,job,until)
