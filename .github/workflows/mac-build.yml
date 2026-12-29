@@ -1,0 +1,47 @@
+name: Mac build
+# A program for Apple silicon Macs, as an artifact of the run. Publishes nothing. The Programs workflow builds
+# every system, but needs runners that a fork doesn't have.
+on:
+  workflow_dispatch:
+  push:
+    branches: [media-command]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: mac-build-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    runs-on: macos-15
+    timeout-minutes: 75
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - name: Build
+        timeout-minutes: 50
+        run: |
+          export PATH="$HOME/.blood/bin:$PATH"
+          ./install.sh build --prefix "$RUNNER_TEMP/stage"
+          echo "PROGRAM=$RUNNER_TEMP/stage/bin/blood-browser" >>"$GITHUB_ENV"
+      - name: Ad-hoc signature
+        run: |
+          codesign --force --sign - --identifier dev.context.blood-browser "$PROGRAM"
+          codesign --verify --strict "$PROGRAM"
+      - name: Package
+        run: |
+          mkdir -p "$RUNNER_TEMP/out"
+          cp "$PROGRAM" "$RUNNER_TEMP/out/blood-browser"
+          cd "$RUNNER_TEMP/out" && shasum -a 256 blood-browser | tee SHA256SUMS
+      - uses: actions/upload-artifact@v7
+        with:
+          name: blood-browser-macos-arm64
+          path: ${{ runner.temp }}/out/
+          retention-days: 30
+      - name: Check the program
+        run: |
+          node tests/smoke/smoke.mjs "$PROGRAM" --js
+          node tests/media/media.mjs "$PROGRAM"
